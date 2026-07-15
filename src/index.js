@@ -1,3 +1,4 @@
+const crypto = require('node:crypto');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { Telegraf, Markup } = require('telegraf');
@@ -13,12 +14,19 @@ const paymentInfo = process.env.PAYMENT_INFO || 'Hubungi admin untuk pembayaran.
 const qrisText = process.env.QRIS_TEXT || '00020101021126610014COM.GO-JEK.WWW01189360091434481656930210G4481656930303UMI51440014ID.CO.QRIS.WWW0215ID10265393264900303UMI5204899953033605802ID5925Crew_store, Digital & Kre6010PEKALONGAN61055117362070703A0163044693';
 const ownerUsername = process.env.OWNER_USERNAME || '';
 const menuIconUrl = process.env.MENU_ICON_URL || 'https://e.top4top.io/p_3840ywgm11.jpg';
-const dataDir = process.env.VERCEL ? '/tmp' : path.join(__dirname, '..');
+const dataDir = path.join(__dirname, '..');
 const ownerUrl = ownerUsername ? `https://t.me/${ownerUsername.replace(/^@/, '')}` : null;
 const sourceProductsPath = path.join(__dirname, '..', 'products.json');
 const productsPath = path.join(dataDir, 'products.json');
 const ordersPath = path.join(dataDir, 'orders.json');
 const settingsPath = path.join(dataDir, 'settings.json');
+const usersPath = path.join(dataDir, 'users.json');
+const kvUrl = process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL;
+const kvToken = process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN;
+const isVercel = Boolean(process.env.VERCEL || process.env.VERCEL_URL);
+const useKvStorage = Boolean(kvUrl && kvToken) || isVercel;
+const DEFAULT_LANG = 'id';
+const SUPPORTED_LANGS = ['id', 'en'];
 
 if (!botToken) {
   throw new Error('BOT_TOKEN belum diisi. Salin .env.example menjadi .env lalu isi token bot.');
@@ -59,7 +67,35 @@ const createDynamicQris = (amount) => {
   return `${payload}${crc16(payload)}`;
 };
 
-const readJson = async (filePath, fallback) => {
+const storageKey = (filePath) => `bot:${path.basename(filePath, '.json')}`;
+
+const memoryStore = new Map();
+
+const kvRequest = async (command) => {
+  if (!kvUrl || !kvToken) {
+    const [cmd, key, value] = command;
+    if (cmd === 'GET') return { result: memoryStore.get(key) ?? null };
+    if (cmd === 'SET') { memoryStore.set(key, value); return { result: 'OK' }; }
+    return { result: null };
+  }
+
+  const response = await fetch(kvUrl, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${kvToken}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify(command)
+  });
+
+  if (!response.ok) {
+    throw new Error(`KV storage error: ${response.status}`);
+  }
+
+  return response.json();
+};
+
+const readLocalJson = async (filePath, fallback) => {
   try {
     return JSON.parse(await fs.readFile(filePath, 'utf8'));
   } catch {
@@ -67,28 +103,94 @@ const readJson = async (filePath, fallback) => {
   }
 };
 
+const readJson = async (filePath, fallback) => {
+  try {
+    if (useKvStorage) {
+      const data = await kvRequest(['GET', storageKey(filePath)]);
+      const value = data.result;
+
+      if (value === null || value === undefined) {
+        const local = await readLocalJson(filePath, null);
+        if (local !== null) {
+          await kvRequest(['SET', storageKey(filePath), JSON.stringify(local)]);
+          return local;
+        }
+        return fallback;
+      }
+
+      return typeof value === 'string' ? JSON.parse(value) : value;
+    }
+
+    return readLocalJson(filePath, fallback);
+  } catch {
+    return fallback;
+  }
+};
+
 const writeJson = async (filePath, data) => {
+  if (useKvStorage) {
+    await kvRequest(['SET', storageKey(filePath), JSON.stringify(data)]);
+    return;
+  }
+
   await fs.writeFile(filePath, `${JSON.stringify(data, null, 2)}\n`);
 };
 
+const ensureJson = async (filePath, fallback) => {
+  if (useKvStorage) {
+    const data = await readJson(filePath, null);
+    const isProductsFile = path.basename(filePath) === 'products.json';
+    const hasNoProductStock = isProductsFile && Array.isArray(data) && data.reduce((total, product) => total + productStock(product).length, 0) === 0;
+    const shouldSeed = data === null || (isProductsFile && Array.isArray(data) && data.length === 0) || hasNoProductStock;
+
+    if (shouldSeed) {
+      await writeJson(filePath, fallback);
+    }
+
+    return;
+  }
+
+  try {
+    await fs.access(filePath);
+  } catch {
+    try {
+      await writeJson(filePath, fallback);
+    } catch {}
+  }
+};
+
 const ensureData = async () => {
-  try {
-    await fs.access(productsPath);
-  } catch {
-    const products = await readJson(sourceProductsPath, []);
-    await writeJson(productsPath, products);
+  const products = await readLocalJson(sourceProductsPath, []);
+
+  await ensureJson(productsPath, products);
+  await ensureJson(ordersPath, []);
+  await ensureJson(settingsPath, { mode: 'public', bannedUsers: [] });
+  await ensureJson(usersPath, {});
+
+  const users = await readJson(usersPath, {});
+  const orders = await readJson(ordersPath, []);
+  let changed = false;
+
+  for (const order of orders) {
+    const id = String(order.userId || '');
+
+    if (!id || users[id]) {
+      continue;
+    }
+
+    users[id] = {
+      id: order.userId,
+      username: order.username || '',
+      firstName: '',
+      language: DEFAULT_LANG,
+      createdAt: order.createdAt || new Date().toISOString(),
+      updatedAt: new Date().toISOString()
+    };
+    changed = true;
   }
 
-  try {
-    await fs.access(ordersPath);
-  } catch {
-    await writeJson(ordersPath, []);
-  }
-
-  try {
-    await fs.access(settingsPath);
-  } catch {
-    await writeJson(settingsPath, { mode: 'public', bannedUsers: [] });
+  if (changed) {
+    await writeUsers(users);
   }
 };
 
@@ -111,9 +213,237 @@ const writeSettings = async (settings) => {
   await writeJson(settingsPath, settings);
 };
 
+const getUsers = async () => {
+  await ensureData();
+  return readJson(usersPath, {});
+};
+
+const writeUsers = async (users) => {
+  await writeJson(usersPath, users);
+};
+
+const registerUser = async (from) => {
+  if (!from?.id) {
+    return null;
+  }
+
+  const users = await getUsers();
+  const id = String(from.id);
+  const existing = users[id] || {};
+  users[id] = {
+    id: from.id,
+    username: from.username || existing.username || '',
+    firstName: from.first_name || existing.firstName || '',
+    language: existing.language || DEFAULT_LANG,
+    updatedAt: new Date().toISOString(),
+    createdAt: existing.createdAt || new Date().toISOString()
+  };
+  await writeUsers(users);
+  return users[id];
+};
+
+const getUserLanguage = async (userId) => {
+  const users = await getUsers();
+  return users[String(userId)]?.language || DEFAULT_LANG;
+};
+
+const setUserLanguage = async (userId, lang) => {
+  if (!SUPPORTED_LANGS.includes(lang)) {
+    return;
+  }
+
+  const users = await getUsers();
+  const id = String(userId);
+  users[id] = users[id] || {
+    id: userId,
+    username: '',
+    firstName: '',
+    language: DEFAULT_LANG,
+    createdAt: new Date().toISOString()
+  };
+  users[id].language = lang;
+  users[id].updatedAt = new Date().toISOString();
+  await writeUsers(users);
+};
+
+const getAllUserIds = async () => {
+  const users = await getUsers();
+  const orders = await getOrders();
+  const ids = new Set([
+    ...Object.keys(users),
+    ...orders.map((order) => String(order.userId)).filter(Boolean)
+  ]);
+
+  return [...ids];
+};
+
+const translations = {
+  id: {
+    banned: 'Akun kamu dibanned dan tidak bisa memakai bot ini.',
+    bannedShort: 'Akun kamu dibanned.',
+    selfMode: 'Bot sedang mode self. Hanya admin, owner, dan developer yang bisa memakai bot.',
+    selfModeShort: 'Bot sedang mode self.',
+    loading: 'Memuat...',
+    welcome: `👋 Halo, selamat datang di ${storeName}!\n\nAku siap bantu kamu belanja produk digital dengan cepat dan nyaman.\n\n✨ Pilih menu di bawah ya:\n🛍️ Katalog untuk lihat produk\n📦 Pesanan Saya untuk cek status order\n📝 Cara Beli untuk panduan transaksi\n🌐 Bahasa untuk ganti bahasa\n💬 Bantuan kalau butuh owner`,
+    catalog: '🛍️ Katalog',
+    myOrders: '📦 Pesanan Saya',
+    howToBuy: '📝 Cara Beli',
+    help: '💬 Bantuan',
+    language: '🌐 Bahasa',
+    adminPanel: '🛠️ Admin Panel',
+    home: '🏠 Home',
+    back: '⬅️ Kembali',
+    stockEmpty: '😔 Stok sedang kosong. Cek lagi nanti atau hubungi owner ya.',
+    noOrders: '📦 Kamu belum punya pesanan. Yuk lihat katalog dulu.',
+    orderStatus: '📌 Status',
+    guide: '╭─ 〔 CARA BELI 〕 ─╮\n│ 1. Tekan menu 🛍️ Katalog\n│ 2. Pilih list produk\n│ 3. Pilih variasi/durasi produk\n│ 4. Tekan tombol 🛒 Beli\n│ 5. Scan QRIS yang dikirim bot\n│ 6. Nominal QRIS otomatis sesuai harga\n│ 7. Setelah bayar, tekan ✅ Saya sudah membayar\n│ 8. Tunggu admin accept pembayaran\n│ 9. Jika sudah di-ACC, stok/data akun dikirim otomatis\n╰───────────────────────╯\n\nJika ada kendala, tekan tombol Bantuan untuk chat owner.',
+    helpText: '💬 Butuh bantuan? Tekan tombol owner di bawah.',
+    contactOwner: '💬 Pesan Owner',
+    askOwner: '💬 Tanya Owner',
+    buy: '🛒 Beli',
+    paid: '✅ Saya sudah membayar',
+    cancel: '❌ Cancel',
+    productListTitle: 'CREW PRODUCT LIST',
+    page: 'Page',
+    totalProducts: 'Total',
+    products: 'produk',
+    pickProduct: 'Pilih nomor produk lewat tombol di bawah.',
+    totalVariants: 'Total variasi',
+    pickVariant: 'Pilih variasi produk lewat tombol di bawah.',
+    stock: 'Stok',
+    orderCreated: 'Pesanan dibuat.',
+    orderCreatedTitle: 'berhasil dibuat',
+    product: 'Produk',
+    total: 'Total',
+    scanQris: 'Scan QRIS ini. Nominal sudah otomatis sesuai harga produk.',
+    afterPay: 'Jika sudah transfer, tekan tombol di bawah.',
+    orderNotFound: 'Pesanan tidak ditemukan.',
+    orderProcessed: 'Pesanan sudah diproses.',
+    orderCancelled: 'Pesanan dibatalkan.',
+    orderCancelledTitle: 'dibatalkan',
+    paymentSent: 'Pembayaran dikirim ke admin.',
+    paymentChecking: '⏳ Pembayaran sedang dicek admin...',
+    paymentReceived: '✅ Laporan pembayaran diterima. Mohon tunggu konfirmasi admin ya.',
+    noPendingOrder: 'Tidak ada pesanan yang menunggu pembayaran.',
+    proofReceived: '✅ Bukti pembayaran untuk pesanan #{id} sudah diterima. Mohon tunggu konfirmasi admin ya.',
+    paymentConfirmed: '🎉 Pembayaran dikonfirmasi!',
+    yourItem: 'Barang kamu:',
+    thanks: `Terima kasih sudah belanja di ${storeName}.`,
+    orderRejected: '😔 Pesanan #{id} ditolak. Kalau pembayaran sudah benar, silakan hubungi owner ya.',
+    productEmpty: 'Produk kosong atau tidak ditemukan. Buka katalog lagi ya.',
+    productEmptyShort: 'Produk kosong atau tidak ditemukan.',
+    languageMenu: '🌐 Pilih bahasa bot / Choose bot language',
+    languageSetId: '✅ Bahasa diganti ke Bahasa Indonesia.',
+    languageSetEn: '✅ Language changed to English.',
+    currentLanguage: 'Bahasa saat ini',
+    indonesian: '🇮🇩 Indonesia',
+    english: '🇬🇧 English',
+    broadcastAll: '📢 Broadcast ke Semua User',
+    broadcastPrompt: '📢 Kirim pesan broadcast ke SEMUA user bot.\n\nKetik isi pesan yang mau dikirim.',
+    broadcastEmpty: 'Pesan broadcast tidak boleh kosong.',
+    broadcastDone: '✅ Broadcast terkirim ke {sent} user.\n❌ Gagal: {failed}\n👥 Total target: {total}',
+    broadcastInfo: '📢 Info dari',
+    adminOnly: 'Khusus admin.',
+    mainMenuLabel: 'Menu utama:'
+  },
+  en: {
+    banned: 'Your account is banned and cannot use this bot.',
+    bannedShort: 'Your account is banned.',
+    selfMode: 'Bot is in self mode. Only admin, owner, and developer can use the bot.',
+    selfModeShort: 'Bot is in self mode.',
+    loading: 'Loading...',
+    welcome: `👋 Hello, welcome to ${storeName}!\n\nI am ready to help you buy digital products quickly and easily.\n\n✨ Choose a menu below:\n🛍️ Catalog to browse products\n📦 My Orders to check order status\n📝 How to Buy for purchase guide\n🌐 Language to switch language\n💬 Help if you need the owner`,
+    catalog: '🛍️ Catalog',
+    myOrders: '📦 My Orders',
+    howToBuy: '📝 How to Buy',
+    help: '💬 Help',
+    language: '🌐 Language',
+    adminPanel: '🛠️ Admin Panel',
+    home: '🏠 Home',
+    back: '⬅️ Back',
+    stockEmpty: '😔 Stock is currently empty. Check again later or contact the owner.',
+    noOrders: '📦 You have no orders yet. Browse the catalog first.',
+    orderStatus: '📌 Status',
+    guide: '╭─ 〔 HOW TO BUY 〕 ─╮\n│ 1. Open 🛍️ Catalog menu\n│ 2. Choose a product list\n│ 3. Choose product variant/duration\n│ 4. Press 🛒 Buy\n│ 5. Scan the QRIS sent by the bot\n│ 6. QRIS amount matches the product price\n│ 7. After paying, press ✅ I have paid\n│ 8. Wait for admin payment approval\n│ 9. After approved, stock/account data is sent automatically\n╰───────────────────────╯\n\nIf you have issues, press Help to chat with the owner.',
+    helpText: '💬 Need help? Press the owner button below.',
+    contactOwner: '💬 Message Owner',
+    askOwner: '💬 Ask Owner',
+    buy: '🛒 Buy',
+    paid: '✅ I have paid',
+    cancel: '❌ Cancel',
+    productListTitle: 'CREW PRODUCT LIST',
+    page: 'Page',
+    totalProducts: 'Total',
+    products: 'products',
+    pickProduct: 'Choose a product number using the buttons below.',
+    totalVariants: 'Total variants',
+    pickVariant: 'Choose a product variant using the buttons below.',
+    stock: 'Stock',
+    orderCreated: 'Order created.',
+    orderCreatedTitle: 'created successfully',
+    product: 'Product',
+    total: 'Total',
+    scanQris: 'Scan this QRIS. Amount already matches the product price.',
+    afterPay: 'After transfer, press the button below.',
+    orderNotFound: 'Order not found.',
+    orderProcessed: 'Order already processed.',
+    orderCancelled: 'Order cancelled.',
+    orderCancelledTitle: 'cancelled',
+    paymentSent: 'Payment sent to admin.',
+    paymentChecking: '⏳ Payment is being checked by admin...',
+    paymentReceived: '✅ Payment report received. Please wait for admin confirmation.',
+    noPendingOrder: 'No order waiting for payment.',
+    proofReceived: '✅ Payment proof for order #{id} received. Please wait for admin confirmation.',
+    paymentConfirmed: '🎉 Payment confirmed!',
+    yourItem: 'Your item:',
+    thanks: `Thank you for shopping at ${storeName}.`,
+    orderRejected: '😔 Order #{id} was rejected. If payment is correct, please contact the owner.',
+    productEmpty: 'Product is empty or not found. Please open the catalog again.',
+    productEmptyShort: 'Product is empty or not found.',
+    languageMenu: '🌐 Pilih bahasa bot / Choose bot language',
+    languageSetId: '✅ Bahasa diganti ke Bahasa Indonesia.',
+    languageSetEn: '✅ Language changed to English.',
+    currentLanguage: 'Current language',
+    indonesian: '🇮🇩 Indonesia',
+    english: '🇬🇧 English',
+    broadcastAll: '📢 Broadcast All Users',
+    broadcastPrompt: '📢 Send a broadcast message to ALL bot users.\n\nType the message to send.',
+    broadcastEmpty: 'Broadcast message cannot be empty.',
+    broadcastDone: '✅ Broadcast sent to {sent} users.\n❌ Failed: {failed}\n👥 Total targets: {total}',
+    broadcastInfo: '📢 Info from',
+    adminOnly: 'Admin only.',
+    mainMenuLabel: 'Main menu:'
+  }
+};
+
+const t = (lang, key, vars = {}) => {
+  const table = translations[SUPPORTED_LANGS.includes(lang) ? lang : DEFAULT_LANG] || translations.id;
+  let text = table[key] ?? translations.id[key] ?? key;
+
+  for (const [name, value] of Object.entries(vars)) {
+    text = text.replaceAll(`{${name}}`, String(value));
+  }
+
+  return text;
+};
+
+const langOf = async (ctx) => {
+  if (!ctx.from?.id) {
+    return DEFAULT_LANG;
+  }
+
+  return getUserLanguage(ctx.from.id);
+};
+
 const isAdmin = (ctx) => adminIds.includes(String(ctx.from.id));
 
 bot.use(async (ctx, next) => {
+  if (ctx.from) {
+    try {
+      await registerUser(ctx.from);
+    } catch {}
+  }
+
   if (!ctx.from || isAdmin(ctx)) {
     await next();
     return;
@@ -121,24 +451,25 @@ bot.use(async (ctx, next) => {
 
   const settings = await getSettings();
   const userId = String(ctx.from.id);
+  const lang = await getUserLanguage(ctx.from.id);
 
   if ((settings.bannedUsers || []).includes(userId)) {
     if (ctx.callbackQuery) {
-      await ctx.answerCbQuery('Akun kamu dibanned.');
+      await ctx.answerCbQuery(t(lang, 'bannedShort'));
       return;
     }
 
-    await ctx.reply('Akun kamu dibanned dan tidak bisa memakai bot ini.');
+    await ctx.reply(t(lang, 'banned'));
     return;
   }
 
   if (settings.mode === 'self') {
     if (ctx.callbackQuery) {
-      await ctx.answerCbQuery('Bot sedang mode self.');
+      await ctx.answerCbQuery(t(lang, 'selfModeShort'));
       return;
     }
 
-    await ctx.reply('Bot sedang mode self. Hanya admin, owner, dan developer yang bisa memakai bot.');
+    await ctx.reply(t(lang, 'selfMode'));
     return;
   }
 
@@ -206,6 +537,10 @@ const createProductId = (name) => name
   .replace(/[^a-z0-9]+/g, '-')
   .replace(/^-|-$/g, '') || Date.now().toString();
 
+const createOrderId = () => `${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
+
+const clampPage = (page, totalItems, pageSize = 10) => Math.min(Math.max(Number(page) || 0, 0), Math.max(0, Math.ceil(totalItems / pageSize) - 1));
+
 const parseProductInput = (text) => {
   const lines = text.split('\n').map((line) => line.trim()).filter(Boolean);
   const data = {};
@@ -225,11 +560,13 @@ const parseProductInput = (text) => {
 
 const productIcon = (product) => product.icon || '🛍️';
 
-const productCard = (product) => [`🆔 ${product.id}`, `${productIcon(product)} ${product.name}`, `💰 ${formatRupiah(product.price)}`, `📦 Stok: ${product.stock.length}`, `📝 ${product.description}`].join('\n');
+const productStock = (product) => (Array.isArray(product.stock) ? product.stock : []);
+
+const productCard = (product) => [`🆔 ${product.id}`, `${productIcon(product)} ${product.name}`, `💰 ${formatRupiah(product.price)}`, `📦 Stok: ${productStock(product).length}`, `📝 ${product.description}`].join('\n');
 
 const productButtonLabel = (product) => `${productIcon(product)} ${product.name}`;
 
-const compactProductLine = (product, index) => `◽ ${index + 1}. ${productButtonLabel(product)}\n   ${formatRupiah(product.price)} • Stok ${product.stock.length}`;
+const compactProductLine = (product, index) => `◽ ${index + 1}. ${productButtonLabel(product)}\n   ${formatRupiah(product.price)} • Stok ${productStock(product).length}`;
 
 const productBaseName = (product) => (product.groupName || product.name)
   .replace(/\b\d+\s*(hari|day|days|bulan|month|months|tahun|year|years)\b/gi, '')
@@ -247,18 +584,18 @@ const groupProducts = (products) => Object.values(products.reduce((groups, produ
   return groups;
 }, {}));
 
-const productListMessage = (groups, page = 0) => {
+const productListMessage = (groups, page = 0, lang = DEFAULT_LANG) => {
   const pageSize = 10;
   const totalPages = Math.max(1, Math.ceil(groups.length / pageSize));
   const items = groups.slice(page * pageSize, page * pageSize + pageSize);
 
   return [
-    '╭─ 〔 CREW PRODUCT LIST 〕 ─╮',
-    `│ Page ${page + 1}/${totalPages}  •  Total ${groups.length} produk`,
+    `╭─ 〔 ${t(lang, 'productListTitle')} 〕 ─╮`,
+    `│ ${t(lang, 'page')} ${page + 1}/${totalPages}  •  ${t(lang, 'totalProducts')} ${groups.length} ${t(lang, 'products')}`,
     '├────────────────────────',
     ...items.map((group, index) => `│ ${page * pageSize + index + 1} │ ${group.name}`),
     '╰───────────────────────╯',
-    'Pilih nomor produk lewat tombol di bawah.'
+    t(lang, 'pickProduct')
   ].join('\n');
 };
 
@@ -271,18 +608,13 @@ const adminProductListMessage = (products, page = 0) => {
     '╭─ 〔 CREW ADMIN PRODUCT 〕 ─╮',
     `│ Page ${page + 1}/${totalPages}  •  Total ${products.length} produk`,
     '├────────────────────────',
-    ...items.map((product, index) => `│ ${page * pageSize + index + 1} │ ${product.name.toUpperCase()} • Stok ${product.stock.length}`),
+    ...items.map((product, index) => `│ ${page * pageSize + index + 1} │ ${product.name.toUpperCase()} • Stok ${productStock(product).length}`),
     '╰───────────────────────╯',
     'Pilih nomor produk lewat tombol di bawah.'
   ].join('\n');
 };
 
-const mainMenuButtons = () => Markup.inlineKeyboard([
-  [Markup.button.callback('🛍️ Katalog', 'menu:catalog'), Markup.button.callback('📦 Pesanan Saya', 'menu:orders')],
-  [Markup.button.callback('📝 Cara Beli', 'menu:guide'), Markup.button.callback('💬 Bantuan', 'menu:help')]
-]);
-
-const catalogKeyboard = (groups, page = 0) => {
+const catalogKeyboard = (groups, page = 0, lang = DEFAULT_LANG) => {
   const pageSize = 10;
   const start = page * pageSize;
   const buttons = groups.slice(start, start + pageSize).map((group, index) => Markup.button.callback(String(start + index + 1), `catalog:group:${start + index}`));
@@ -295,42 +627,42 @@ const catalogKeyboard = (groups, page = 0) => {
   const navigation = [];
 
   if (page > 0) {
-    navigation.push(Markup.button.callback('⬅️ Preview', `catalog:page:${page - 1}`));
+    navigation.push(Markup.button.callback('⬅️', `catalog:page:${page - 1}`));
   }
 
   if (start + pageSize < groups.length) {
-    navigation.push(Markup.button.callback('➡️ Next', `catalog:page:${page + 1}`));
+    navigation.push(Markup.button.callback('➡️', `catalog:page:${page + 1}`));
   }
 
   if (navigation.length) {
     rows.push(navigation);
   }
 
-  rows.push([Markup.button.callback('🏠 Home', 'menu:home')]);
+  rows.push([Markup.button.callback(t(lang, 'home'), 'menu:home')]);
   return Markup.inlineKeyboard(rows);
 };
 
-const variantKeyboard = (group) => Markup.inlineKeyboard([
+const variantKeyboard = (group, lang = DEFAULT_LANG) => Markup.inlineKeyboard([
   ...group.products.map((product) => [Markup.button.callback(`${productVariantName(product)} • ${formatRupiah(product.price)}`, `catalog:item:${product.id}`)]),
-  [Markup.button.callback('⬅️ Kembali ke List', 'catalog:list'), Markup.button.callback('🏠 Home', 'menu:home')]
+  [Markup.button.callback(t(lang, 'back'), 'catalog:list'), Markup.button.callback(t(lang, 'home'), 'menu:home')]
 ]);
 
-const productDetailButtons = (product) => Markup.inlineKeyboard([
-  [Markup.button.callback(`🛒 Beli ${productIcon(product)}`, `buy:${product.id}`)],
-  [Markup.button.callback('⬅️ Kembali ke Katalog', 'catalog:list'), ownerButton('💬 Tanya Owner')]
+const productDetailButtons = (product, lang = DEFAULT_LANG) => Markup.inlineKeyboard([
+  [Markup.button.callback(`${t(lang, 'buy')} ${productIcon(product)}`, `buy:${product.id}`)],
+  [Markup.button.callback(t(lang, 'back'), 'catalog:list'), ownerButton(t(lang, 'askOwner'))]
 ]);
 
-const paymentButtons = (orderId) => Markup.inlineKeyboard([
-  [Markup.button.callback('✅ Saya sudah membayar', `paid:${orderId}`)],
-  [Markup.button.callback('❌ Cancel', `cancel_order:${orderId}`), ownerButton('💬 Tanya Owner')]
+const paymentButtons = (orderId, lang = DEFAULT_LANG) => Markup.inlineKeyboard([
+  [Markup.button.callback(t(lang, 'paid'), `paid:${orderId}`)],
+  [Markup.button.callback(t(lang, 'cancel'), `cancel_order:${orderId}`), ownerButton(t(lang, 'askOwner'))]
 ]);
 
 const formatStockList = (product) => {
-  if (!product.stock.length) {
+  if (!productStock(product).length) {
     return '❌ Stok habis';
   }
 
-  return product.stock.map((item, index) => `${index + 1}. ${item}`).join('\n');
+  return productStock(product).map((item, index) => `${index + 1}. ${item}`).join('\n');
 };
 
 const parseStockText = (text) => text
@@ -338,7 +670,7 @@ const parseStockText = (text) => text
   .map((item) => item.trim().replace(/^\d+[.)]\s*/, ''))
   .filter(Boolean);
 
-const stockManageMessage = (product) => [`📦 Kelola Stok`, '', `${productIcon(product)} ${product.name}`, `Jumlah stok realtime: ${product.stock.length}`, '', formatStockList(product), '', 'Untuk mengubah stok: tekan Update Data Stok, lalu kirim ulang teks stok bernomor yang sudah kamu edit.'].join('\n');
+const stockManageMessage = (product) => [`📦 Kelola Stok`, '', `${productIcon(product)} ${product.name}`, `Jumlah stok realtime: ${productStock(product).length}`, '', formatStockList(product), '', 'Untuk mengubah stok: tekan Update Data Stok, lalu kirim ulang teks stok bernomor yang sudah kamu edit.'].join('\n');
 
 const addProductMenu = () => Markup.inlineKeyboard([
   [Markup.button.callback('🆕 Buat List Produk Baru', 'admin:add_product:new')],
@@ -362,7 +694,7 @@ const adminProductMenu = () => Markup.inlineKeyboard([
   [Markup.button.callback('🧹 Hapus List Produk', 'admin:delete_group_menu')],
   [Markup.button.callback('🔐 Mode Bot', 'admin:bot_mode')],
   [Markup.button.callback('🚫 Ban User', 'admin:ban_user'), Markup.button.callback('✅ Unban User', 'admin:unban_user')],
-  [Markup.button.callback('📢 Broadcast Pembeli', 'admin:broadcast')],
+  [Markup.button.callback('📢 Broadcast ke Semua User', 'admin:broadcast')],
   [Markup.button.callback('🏠 Home', 'menu:home')]
 ]);
 
@@ -380,6 +712,7 @@ const productEditButtons = (productId) => Markup.inlineKeyboard([
 ]);
 
 const productStockButtons = (productId) => Markup.inlineKeyboard([
+  [Markup.button.callback('➕ Tambah Stok', `admin:add_stock:${productId}`)],
   [Markup.button.callback('✏️ Update Data Stok', `admin:set_stock:${productId}`)],
   [Markup.button.callback('🧹 Kosongkan Stok', `admin:clear_stock:${productId}`)],
   [Markup.button.callback('⬅️ Kembali', `admin:show_product:${productId}`)]
@@ -413,14 +746,15 @@ const adminProductsKeyboard = (products, page = 0) => {
   return Markup.inlineKeyboard(rows);
 };
 
-const mainMenu = (ctx) => {
+const mainMenu = (ctx, lang = DEFAULT_LANG) => {
   const rows = [
-    [Markup.button.callback('🛍️ Katalog', 'menu:catalog'), Markup.button.callback('📦 Pesanan Saya', 'menu:orders')],
-    [Markup.button.callback('📝 Cara Beli', 'menu:guide'), ownerUrl ? Markup.button.url('💬 Bantuan', ownerUrl) : Markup.button.callback('💬 Bantuan', 'menu:help')]
+    [Markup.button.callback(t(lang, 'catalog'), 'menu:catalog'), Markup.button.callback(t(lang, 'myOrders'), 'menu:orders')],
+    [Markup.button.callback(t(lang, 'howToBuy'), 'menu:guide'), Markup.button.callback(t(lang, 'language'), 'menu:language')],
+    [ownerUrl ? Markup.button.url(t(lang, 'help'), ownerUrl) : Markup.button.callback(t(lang, 'help'), 'menu:help')]
   ];
 
   if (isAdmin(ctx)) {
-    rows.push([Markup.button.callback('🛠️ Admin Panel', 'admin:panel')]);
+    rows.push([Markup.button.callback(t(lang, 'adminPanel'), 'admin:panel')]);
   }
 
   return Markup.inlineKeyboard(rows);
@@ -430,155 +764,169 @@ const ownerButton = (label = '💬 Pesan Owner') => ownerUrl
   ? Markup.button.url(label, ownerUrl)
   : Markup.button.callback(label, 'contact_owner');
 
-const ownerButtons = () => Markup.inlineKeyboard([
-  ownerButton()
+const ownerButtons = (lang = DEFAULT_LANG) => Markup.inlineKeyboard([
+  ownerButton(t(lang, 'contactOwner'))
 ]);
 
-const welcomeMessage = () => [
-  `👋 Halo, selamat datang di ${storeName}!`,
-  '',
-  'Aku siap bantu kamu belanja produk digital dengan cepat dan nyaman.',
-  '',
-  '✨ Pilih menu di bawah ya:',
-  '🛍️ Katalog untuk lihat produk',
-  '📦 Pesanan Saya untuk cek status order',
-  '📝 Cara Beli untuk panduan transaksi',
-  '💬 Bantuan kalau butuh owner'
-].join('\n');
+const languageMenu = (lang = DEFAULT_LANG) => Markup.inlineKeyboard([
+  [Markup.button.callback(t(lang, 'indonesian'), 'lang:id'), Markup.button.callback(t(lang, 'english'), 'lang:en')],
+  [Markup.button.callback(t(lang, 'back'), 'menu:home')]
+]);
+
+const welcomeMessage = (lang = DEFAULT_LANG) => t(lang, 'welcome');
 
 bot.start(async (ctx) => {
-  await replyMenu(ctx, welcomeMessage(), mainMenu(ctx));
+  await registerUser(ctx.from);
+  const lang = await langOf(ctx);
+  await replyMenu(ctx, welcomeMessage(lang), mainMenu(ctx, lang));
 });
 
 bot.action('menu:home', async (ctx) => {
   catalogSessions.delete(ctx.from.id);
   adminSessions.delete(ctx.from.id);
-  await ctx.answerCbQuery('Memuat...');
-  await replyMenu(ctx, welcomeMessage(), mainMenu(ctx));
+  const lang = await langOf(ctx);
+  await ctx.answerCbQuery(t(lang, 'loading'));
+  await replyMenu(ctx, welcomeMessage(lang), mainMenu(ctx, lang));
+});
+
+bot.action('menu:language', async (ctx) => {
+  const lang = await langOf(ctx);
+  await ctx.answerCbQuery(t(lang, 'loading'));
+  await editOrReply(ctx, `${t(lang, 'languageMenu')}\n\n${t(lang, 'currentLanguage')}: ${lang === 'en' ? t(lang, 'english') : t(lang, 'indonesian')}`, languageMenu(lang));
+});
+
+bot.action(/^lang:(id|en)$/, async (ctx) => {
+  const nextLang = ctx.match[1];
+  await setUserLanguage(ctx.from.id, nextLang);
+  await ctx.answerCbQuery(nextLang === 'en' ? t('en', 'languageSetEn') : t('id', 'languageSetId'));
+  await replyMenu(ctx, welcomeMessage(nextLang), mainMenu(ctx, nextLang));
 });
 
 const sendCatalog = async (ctx, page = 0) => {
+  const lang = await langOf(ctx);
   const products = await getProducts();
-  const availableProducts = products.filter((product) => product.stock.length > 0);
+  const availableProducts = products.filter((product) => productStock(product).length > 0);
 
   if (!availableProducts.length) {
-    await editOrReply(ctx, '😔 Stok sedang kosong. Cek lagi nanti atau hubungi owner ya.', ownerButtons());
+    await editOrReply(ctx, t(lang, 'stockEmpty'), ownerButtons(lang));
     return;
   }
 
   const groups = groupProducts(availableProducts);
-  catalogSessions.set(ctx.from.id, { page });
-  await replyMenu(ctx, productListMessage(groups, page), catalogKeyboard(groups, page));
+  const safePage = clampPage(page, groups.length);
+  catalogSessions.set(ctx.from.id, { page: safePage });
+  await replyMenu(ctx, productListMessage(groups, safePage, lang), catalogKeyboard(groups, safePage, lang));
 };
 
 bot.action('menu:catalog', async (ctx) => {
-  await ctx.answerCbQuery('Memuat...');
+  const lang = await langOf(ctx);
+  await ctx.answerCbQuery(t(lang, 'loading'));
   await sendCatalog(ctx);
 });
 
 bot.action(/^catalog:page:(\d+)$/, async (ctx) => {
-  await ctx.answerCbQuery('Memuat...');
+  const lang = await langOf(ctx);
+  await ctx.answerCbQuery(t(lang, 'loading'));
   await sendCatalog(ctx, Number(ctx.match[1]));
 });
 
-bot.hears(['Katalog', '🛍️ Katalog'], async (ctx) => {
-  const products = await getProducts();
-  const availableProducts = products.filter((product) => product.stock.length > 0);
-
-  if (!availableProducts.length) {
-    await ctx.reply('😔 Stok sedang kosong. Cek lagi nanti atau hubungi owner ya.', ownerButtons());
-    return;
-  }
-
-  const groups = groupProducts(availableProducts);
-  catalogSessions.set(ctx.from.id, { page: 0 });
-  await replyMenu(ctx, productListMessage(groups), catalogKeyboard(groups));
+bot.hears(['Katalog', '🛍️ Katalog', 'Catalog', '🛍️ Catalog'], async (ctx) => {
+  await sendCatalog(ctx);
 });
 
 bot.action('menu:guide', async (ctx) => {
-  await ctx.answerCbQuery('Memuat...');
-  await editOrReply(ctx, ['╭─ 〔 CARA BELI 〕 ─╮', '│ 1. Tekan menu 🛍️ Katalog', '│ 2. Pilih list produk', '│ 3. Pilih variasi/durasi produk', '│ 4. Tekan tombol 🛒 Beli', '│ 5. Scan QRIS yang dikirim bot', '│ 6. Nominal QRIS otomatis sesuai harga', '│ 7. Setelah bayar, tekan ✅ Saya sudah membayar', '│ 8. Tunggu admin accept pembayaran', '│ 9. Jika sudah di-ACC, stok/data akun dikirim otomatis', '╰───────────────────────╯', '', 'Jika ada kendala, tekan tombol Bantuan untuk chat owner.'].join('\n'), Markup.inlineKeyboard([[Markup.button.callback('⬅️ Kembali', 'menu:home')]]));
+  const lang = await langOf(ctx);
+  await ctx.answerCbQuery(t(lang, 'loading'));
+  await editOrReply(ctx, t(lang, 'guide'), Markup.inlineKeyboard([[Markup.button.callback(t(lang, 'back'), 'menu:home')]]));
 });
 
 bot.action('menu:help', async (ctx) => {
-  await ctx.answerCbQuery('Memuat...');
-  await editOrReply(ctx, '💬 Butuh bantuan? Tekan tombol owner di bawah.', Markup.inlineKeyboard([[ownerButton('💬 Pesan Owner')], [Markup.button.callback('⬅️ Kembali', 'menu:home')]]));
+  const lang = await langOf(ctx);
+  await ctx.answerCbQuery(t(lang, 'loading'));
+  await editOrReply(ctx, t(lang, 'helpText'), Markup.inlineKeyboard([[ownerButton(t(lang, 'contactOwner'))], [Markup.button.callback(t(lang, 'back'), 'menu:home')]]));
 });
 
 bot.action('menu:orders', async (ctx) => {
+  const lang = await langOf(ctx);
   const orders = await getOrders();
   const userOrders = orders.filter((order) => order.userId === ctx.from.id).slice(-5).reverse();
-  await ctx.answerCbQuery('Memuat...');
+  await ctx.answerCbQuery(t(lang, 'loading'));
 
   if (!userOrders.length) {
-    await editOrReply(ctx, '📦 Kamu belum punya pesanan. Yuk lihat katalog dulu.', Markup.inlineKeyboard([[Markup.button.callback('🛍️ Katalog', 'menu:catalog')], [Markup.button.callback('⬅️ Kembali', 'menu:home')]]));
+    await editOrReply(ctx, t(lang, 'noOrders'), Markup.inlineKeyboard([[Markup.button.callback(t(lang, 'catalog'), 'menu:catalog')], [Markup.button.callback(t(lang, 'back'), 'menu:home')]]));
     return;
   }
 
-  await editOrReply(ctx, userOrders.map((order) => `#${order.id}\n🛍️ ${order.productName}\n📌 Status: ${order.status}`).join('\n\n'), Markup.inlineKeyboard([[Markup.button.callback('⬅️ Kembali', 'menu:home')]]));
+  await editOrReply(ctx, userOrders.map((order) => `#${order.id}\n🛍️ ${order.productName}\n${t(lang, 'orderStatus')}: ${order.status}`).join('\n\n'), Markup.inlineKeyboard([[Markup.button.callback(t(lang, 'back'), 'menu:home')]]));
 });
 
-bot.hears(['Cara Beli', '📝 Cara Beli'], async (ctx) => {
-  await replyClean(ctx, ['╭─ 〔 CARA BELI 〕 ─╮', '│ 1. Tekan menu 🛍️ Katalog', '│ 2. Pilih list produk', '│ 3. Pilih variasi/durasi produk', '│ 4. Tekan tombol 🛒 Beli', '│ 5. Scan QRIS yang dikirim bot', '│ 6. Nominal QRIS otomatis sesuai harga', '│ 7. Setelah bayar, tekan ✅ Saya sudah membayar', '│ 8. Tunggu admin accept pembayaran', '│ 9. Jika sudah di-ACC, stok/data akun dikirim otomatis', '╰───────────────────────╯', '', 'Jika ada kendala, tekan tombol Bantuan untuk chat owner.'].join('\n'), mainMenu(ctx));
+bot.hears(['Cara Beli', '📝 Cara Beli', 'How to Buy', '📝 How to Buy'], async (ctx) => {
+  const lang = await langOf(ctx);
+  await replyClean(ctx, t(lang, 'guide'), mainMenu(ctx, lang));
 });
 
-bot.hears(['Bantuan', '💬 Bantuan'], async (ctx) => {
-  await ctx.reply('💬 Butuh bantuan? Kamu bisa kirim pesan ke bot ini atau langsung tekan tombol Pesan Owner di bawah.', ownerButtons());
+bot.hears(['Bantuan', '💬 Bantuan', 'Help', '💬 Help'], async (ctx) => {
+  const lang = await langOf(ctx);
+  await ctx.reply(t(lang, 'helpText'), ownerButtons(lang));
 });
 
 bot.action(/^catalog:group:(\d+)$/, async (ctx) => {
+  const lang = await langOf(ctx);
   const products = await getProducts();
-  const groups = groupProducts(products.filter((product) => product.stock.length > 0));
+  const groups = groupProducts(products.filter((product) => productStock(product).length > 0));
   const group = groups[Number(ctx.match[1])];
 
   if (!group) {
-    await ctx.answerCbQuery('Produk tidak ditemukan.');
+    await ctx.answerCbQuery(t(lang, 'productEmptyShort'));
     return;
   }
 
-  await ctx.answerCbQuery('Memuat...');
-  await editOrReply(ctx, [`╭─ 〔 ${group.name} 〕 ─╮`, `│ Total variasi: ${group.products.length}`, '╰───────────────────────╯', 'Pilih variasi produk lewat tombol di bawah.'].join('\n'), variantKeyboard(group));
+  await ctx.answerCbQuery(t(lang, 'loading'));
+  await editOrReply(ctx, [`╭─ 〔 ${group.name} 〕 ─╮`, `│ ${t(lang, 'totalVariants')}: ${group.products.length}`, '╰───────────────────────╯', t(lang, 'pickVariant')].join('\n'), variantKeyboard(group, lang));
 });
 
 bot.action(/^catalog:item:(.+)$/, async (ctx) => {
+  const lang = await langOf(ctx);
   const products = await getProducts();
-  const product = products.find((item) => item.id === ctx.match[1] && item.stock.length > 0);
+  const product = products.find((item) => item.id === ctx.match[1] && productStock(item).length > 0);
 
   if (!product) {
-    await ctx.answerCbQuery('Produk kosong atau tidak ditemukan.');
+    await ctx.answerCbQuery(t(lang, 'productEmptyShort'));
     return;
   }
 
   catalogSessions.set(ctx.from.id, { ...(catalogSessions.get(ctx.from.id) || { page: 0 }), selectedProductId: product.id });
-  await ctx.answerCbQuery('Memuat...');
+  await ctx.answerCbQuery(t(lang, 'loading'));
   await editOrReply(
     ctx,
-    [`${productIcon(product)} ${product.name}`, '', `💰 Harga: ${formatRupiah(product.price)}`, `📦 Stok: ${product.stock.length}`, '', `📝 ${product.description}`, '', 'Pilih aksi di tombol bawah pesan ini.'].join('\n'),
-    productDetailButtons(product)
+    [`${productIcon(product)} ${product.name}`, '', `💰 ${formatRupiah(product.price)}`, `📦 ${t(lang, 'stock')}: ${productStock(product).length}`, '', `📝 ${product.description}`].join('\n'),
+    productDetailButtons(product, lang)
   );
 });
 
 bot.action('catalog:list', async (ctx) => {
+  const lang = await langOf(ctx);
   const products = await getProducts();
-  const availableProducts = products.filter((product) => product.stock.length > 0);
+  const availableProducts = products.filter((product) => productStock(product).length > 0);
   const session = catalogSessions.get(ctx.from.id) || { page: 0 };
 
   if (!availableProducts.length) {
-    await ctx.answerCbQuery('Stok kosong.');
-    await ctx.reply('😔 Stok sedang kosong. Cek lagi nanti atau hubungi owner ya.', ownerButtons());
+    await ctx.answerCbQuery(t(lang, 'stockEmpty'));
+    await ctx.reply(t(lang, 'stockEmpty'), ownerButtons(lang));
     return;
   }
 
   const groups = groupProducts(availableProducts);
+  session.page = clampPage(session.page, groups.length);
   session.selectedProductId = null;
   catalogSessions.set(ctx.from.id, session);
-  await ctx.answerCbQuery('Memuat...');
-  await editOrReply(ctx, productListMessage(groups, session.page), catalogKeyboard(groups, session.page));
+  await ctx.answerCbQuery(t(lang, 'loading'));
+  await editOrReply(ctx, productListMessage(groups, session.page, lang), catalogKeyboard(groups, session.page, lang));
 });
 
 bot.hears(['➡️ Selanjutnya', '⬅️ Sebelumnya', '⬅️ Kembali ke Katalog'], async (ctx) => {
   const products = await getProducts();
-  const availableProducts = products.filter((product) => product.stock.length > 0);
+  const availableProducts = products.filter((product) => productStock(product).length > 0);
   const session = catalogSessions.get(ctx.from.id) || { page: 0 };
 
   if (ctx.message.text === '➡️ Selanjutnya') {
@@ -594,6 +942,7 @@ bot.hears(['➡️ Selanjutnya', '⬅️ Sebelumnya', '⬅️ Kembali ke Katalog
   }
 
   const groups = groupProducts(availableProducts);
+  session.page = clampPage(session.page, groups.length);
   catalogSessions.set(ctx.from.id, session);
   await replyMenu(ctx, productListMessage(groups, session.page), catalogKeyboard(groups, session.page));
 });
@@ -619,6 +968,7 @@ bot.hears(['➡️ Produk Selanjutnya', '⬅️ Produk Sebelumnya'], async (ctx)
     session.page = Math.max(0, session.page - 1);
   }
 
+  session.page = clampPage(session.page, products.length);
   adminSessions.set(ctx.from.id, session);
   await replyMenu(
     ctx,
@@ -648,7 +998,7 @@ bot.hears(/^\d+$/, async (ctx, next) => {
     return;
   }
 
-  const availableProducts = products.filter((product) => product.stock.length > 0);
+  const availableProducts = products.filter((product) => productStock(product).length > 0);
   const product = availableProducts[Number(ctx.message.text) - 1];
 
   if (!product) {
@@ -656,45 +1006,49 @@ bot.hears(/^\d+$/, async (ctx, next) => {
     return;
   }
 
+  const lang = await langOf(ctx);
   catalogSessions.set(ctx.from.id, { ...(catalogSessions.get(ctx.from.id) || { page: 0 }), selectedProductId: product.id });
   await ctx.reply(
-    [`${productIcon(product)} ${product.name}`, '', `💰 Harga: ${formatRupiah(product.price)}`, `📦 Stok: ${product.stock.length}`, '', `📝 ${product.description}`, '', 'Pilih aksi di tombol bawah pesan ini.'].join('\n'),
-    productDetailButtons(product)
+    [`${productIcon(product)} ${product.name}`, '', `💰 ${formatRupiah(product.price)}`, `📦 ${t(lang, 'stock')}: ${productStock(product).length}`, '', `📝 ${product.description}`].join('\n'),
+    productDetailButtons(product, lang)
   );
 });
 
-bot.hears(['🏠 Menu Utama', '🏠 Home'], async (ctx) => {
+bot.hears(['🏠 Menu Utama', '🏠 Home', 'Main Menu'], async (ctx) => {
   catalogSessions.delete(ctx.from.id);
   adminSessions.delete(ctx.from.id);
-  await ctx.reply('Menu utama:', mainMenu(ctx));
+  const lang = await langOf(ctx);
+  await ctx.reply(t(lang, 'mainMenuLabel'), mainMenu(ctx, lang));
 });
 
-bot.hears(['Pesanan Saya', '📦 Pesanan Saya'], async (ctx) => {
+bot.hears(['Pesanan Saya', '📦 Pesanan Saya', 'My Orders', '📦 My Orders'], async (ctx) => {
+  const lang = await langOf(ctx);
   const orders = await getOrders();
   const userOrders = orders.filter((order) => order.userId === ctx.from.id).slice(-5).reverse();
 
   if (!userOrders.length) {
-    await ctx.reply('📦 Kamu belum punya pesanan. Yuk lihat katalog dulu.', mainMenu(ctx));
+    await ctx.reply(t(lang, 'noOrders'), mainMenu(ctx, lang));
     return;
   }
 
-  await ctx.reply(userOrders.map((order) => `#${order.id}\n🛍️ ${order.productName}\n📌 Status: ${order.status}`).join('\n\n'), mainMenu(ctx));
+  await ctx.reply(userOrders.map((order) => `#${order.id}\n🛍️ ${order.productName}\n${t(lang, 'orderStatus')}: ${order.status}`).join('\n\n'), mainMenu(ctx, lang));
 });
 
-bot.hears('🛒 Beli Produk Ini', async (ctx) => {
+bot.hears(['🛒 Beli Produk Ini', '🛒 Buy This Product'], async (ctx) => {
+  const lang = await langOf(ctx);
   const session = catalogSessions.get(ctx.from.id);
   const productId = session?.selectedProductId;
   const products = await getProducts();
   const product = products.find((item) => item.id === productId);
 
-  if (!product || product.stock.length === 0) {
-    await ctx.reply('Produk kosong atau tidak ditemukan. Buka katalog lagi ya.', mainMenu(ctx));
+  if (!product || productStock(product).length === 0) {
+    await ctx.reply(t(lang, 'productEmpty'), mainMenu(ctx, lang));
     return;
   }
 
   const orders = await getOrders();
   const order = {
-    id: Date.now().toString(),
+    id: createOrderId(),
     userId: ctx.from.id,
     username: ctx.from.username || ctx.from.first_name,
     productId: product.id,
@@ -706,29 +1060,31 @@ bot.hears('🛒 Beli Produk Ini', async (ctx) => {
 
   orders.push(order);
   await writeJson(ordersPath, orders);
+  await registerUser(ctx.from);
   const qrisBuffer = await QRCode.toBuffer(createDynamicQris(product.price), { margin: 1, width: 360 });
   await ctx.replyWithPhoto(
     { source: qrisBuffer },
     {
-      caption: [`✅ Pesanan #${order.id} berhasil dibuat`, '', `🛍️ Produk: ${product.name}`, `💰 Total: ${formatRupiah(product.price)}`, '', 'Scan QRIS ini. Nominal sudah otomatis sesuai harga produk.', '', 'Jika sudah transfer, tekan tombol di bawah.'].join('\n'),
-      ...paymentButtons(order.id)
+      caption: [`✅ #${order.id} ${t(lang, 'orderCreatedTitle')}`, '', `🛍️ ${t(lang, 'product')}: ${product.name}`, `💰 ${t(lang, 'total')}: ${formatRupiah(product.price)}`, '', t(lang, 'scanQris'), '', t(lang, 'afterPay')].join('\n'),
+      ...paymentButtons(order.id, lang)
     }
   );
 });
 
 bot.action(/^buy:(.+)$/, async (ctx) => {
+  const lang = await langOf(ctx);
   const productId = ctx.match[1];
   const products = await getProducts();
   const product = products.find((item) => item.id === productId);
 
-  if (!product || product.stock.length === 0) {
-    await ctx.answerCbQuery('Produk kosong atau tidak ditemukan.');
+  if (!product || productStock(product).length === 0) {
+    await ctx.answerCbQuery(t(lang, 'productEmptyShort'));
     return;
   }
 
   const orders = await getOrders();
   const order = {
-    id: Date.now().toString(),
+    id: createOrderId(),
     userId: ctx.from.id,
     username: ctx.from.username || ctx.from.first_name,
     productId: product.id,
@@ -740,60 +1096,63 @@ bot.action(/^buy:(.+)$/, async (ctx) => {
 
   orders.push(order);
   await writeJson(ordersPath, orders);
+  await registerUser(ctx.from);
   const qrisBuffer = await QRCode.toBuffer(createDynamicQris(product.price), { margin: 1, width: 360 });
-  await ctx.answerCbQuery('Pesanan dibuat.');
+  await ctx.answerCbQuery(t(lang, 'orderCreated'));
   await ctx.replyWithPhoto(
     { source: qrisBuffer },
     {
-      caption: [`✅ Pesanan #${order.id} berhasil dibuat`, '', `🛍️ Produk: ${product.name}`, `💰 Total: ${formatRupiah(product.price)}`, '', 'Scan QRIS ini. Nominal sudah otomatis sesuai harga produk.', '', 'Jika sudah transfer, tekan tombol di bawah.'].join('\n'),
-      ...paymentButtons(order.id)
+      caption: [`✅ #${order.id} ${t(lang, 'orderCreatedTitle')}`, '', `🛍️ ${t(lang, 'product')}: ${product.name}`, `💰 ${t(lang, 'total')}: ${formatRupiah(product.price)}`, '', t(lang, 'scanQris'), '', t(lang, 'afterPay')].join('\n'),
+      ...paymentButtons(order.id, lang)
     }
   );
 });
 
 bot.action(/^cancel_order:(.+)$/, async (ctx) => {
+  const lang = await langOf(ctx);
   const orderId = ctx.match[1];
   const orders = await getOrders();
   const order = orders.find((item) => item.id === orderId && item.userId === ctx.from.id);
 
   if (!order) {
-    await ctx.answerCbQuery('Pesanan tidak ditemukan.');
+    await ctx.answerCbQuery(t(lang, 'orderNotFound'));
     return;
   }
 
   if (order.status !== 'Menunggu pembayaran') {
-    await ctx.answerCbQuery('Pesanan sudah diproses.');
+    await ctx.answerCbQuery(t(lang, 'orderProcessed'));
     return;
   }
 
   order.status = 'Dibatalkan';
   order.cancelledAt = new Date().toISOString();
   await writeJson(ordersPath, orders);
-  await ctx.answerCbQuery('Pesanan dibatalkan.');
-  await ctx.editMessageCaption([`❌ Pesanan #${order.id} dibatalkan`, '', `Produk: ${order.productName}`, `Total: ${formatRupiah(order.price)}`].join('\n'), Markup.inlineKeyboard([[Markup.button.callback('🏠 Home', 'menu:home')]]));
+  await ctx.answerCbQuery(t(lang, 'orderCancelled'));
+  await ctx.editMessageCaption([`❌ #${order.id} ${t(lang, 'orderCancelledTitle')}`, '', `${t(lang, 'product')}: ${order.productName}`, `${t(lang, 'total')}: ${formatRupiah(order.price)}`].join('\n'), Markup.inlineKeyboard([[Markup.button.callback(t(lang, 'home'), 'menu:home')]]));
 });
 
 bot.action(/^paid:(.+)$/, async (ctx) => {
+  const lang = await langOf(ctx);
   const orderId = ctx.match[1];
   const orders = await getOrders();
   const order = orders.find((item) => item.id === orderId && item.userId === ctx.from.id);
 
   if (!order) {
-    await ctx.answerCbQuery('Pesanan tidak ditemukan.');
+    await ctx.answerCbQuery(t(lang, 'orderNotFound'));
     return;
   }
 
   if (order.status !== 'Menunggu pembayaran') {
-    await ctx.answerCbQuery('Pesanan sudah diproses.');
+    await ctx.answerCbQuery(t(lang, 'orderProcessed'));
     return;
   }
 
   order.status = 'Menunggu konfirmasi admin';
   order.paidAt = new Date().toISOString();
   await writeJson(ordersPath, orders);
-  await ctx.answerCbQuery('Pembayaran dikirim ke admin.');
-  await ctx.editMessageCaption([`⏳ Pembayaran sedang dicek admin...`, '', `Pesanan #${order.id}`, `Produk: ${order.productName}`, `Total: ${formatRupiah(order.price)}`].join('\n'));
-  await ctx.reply('✅ Laporan pembayaran diterima. Mohon tunggu konfirmasi admin ya.', mainMenu(ctx));
+  await ctx.answerCbQuery(t(lang, 'paymentSent'));
+  await ctx.editMessageCaption([t(lang, 'paymentChecking'), '', `#${order.id}`, `${t(lang, 'product')}: ${order.productName}`, `${t(lang, 'total')}: ${formatRupiah(order.price)}`].join('\n'));
+  await ctx.reply(t(lang, 'paymentReceived'), mainMenu(ctx, lang));
 
   const paidDate = new Intl.DateTimeFormat('id-ID', {
     dateStyle: 'full',
@@ -816,17 +1175,19 @@ bot.action(/^paid:(.+)$/, async (ctx) => {
 });
 
 bot.on('photo', async (ctx) => {
+  const lang = await langOf(ctx);
   const orders = await getOrders();
   const order = [...orders].reverse().find((item) => item.userId === ctx.from.id && item.status === 'Menunggu pembayaran');
 
   if (!order) {
-    await ctx.reply('Tidak ada pesanan yang menunggu pembayaran.', mainMenu(ctx));
+    await ctx.reply(t(lang, 'noPendingOrder'), mainMenu(ctx, lang));
     return;
   }
 
   order.status = 'Menunggu konfirmasi admin';
+  order.paidAt = new Date().toISOString();
   await writeJson(ordersPath, orders);
-  await ctx.reply(`✅ Bukti pembayaran untuk pesanan #${order.id} sudah diterima. Mohon tunggu konfirmasi admin ya.`, mainMenu(ctx));
+  await ctx.reply(t(lang, 'proofReceived', { id: order.id }), mainMenu(ctx, lang));
 
   for (const adminId of adminIds) {
     try {
@@ -845,7 +1206,7 @@ bot.on('photo', async (ctx) => {
 
 bot.action(/^confirm:(.+)$/, async (ctx) => {
   if (!isAdmin(ctx)) {
-    await ctx.answerCbQuery('Khusus admin.');
+    await ctx.answerCbQuery(t(DEFAULT_LANG, 'adminOnly'));
     return;
   }
 
@@ -855,24 +1216,40 @@ bot.action(/^confirm:(.+)$/, async (ctx) => {
   const order = orders.find((item) => item.id === orderId);
   const product = products.find((item) => item.id === order?.productId);
 
-  if (!order || !product || !product.stock.length) {
-    await ctx.answerCbQuery('Pesanan atau stok tidak tersedia.');
+  if (!order || !product) {
+    await ctx.answerCbQuery('Pesanan atau produk tidak ditemukan.');
     return;
   }
 
+  if (order.status !== 'Menunggu konfirmasi admin') {
+    await ctx.answerCbQuery(`Pesanan sudah ${order.status}.`);
+    return;
+  }
+
+  if (!productStock(product).length) {
+    await ctx.answerCbQuery('Stok produk kosong.');
+    return;
+  }
+
+  product.stock = productStock(product);
   const item = product.stock.shift();
   order.status = 'Selesai';
   order.deliveredAt = new Date().toISOString();
   await writeJson(productsPath, products);
   await writeJson(ordersPath, orders);
-  await ctx.telegram.sendMessage(order.userId, [`🎉 Pembayaran dikonfirmasi!`, '', `Pesanan #${order.id}`, `Produk: ${order.productName}`, '', 'Barang kamu:', item, '', `Terima kasih sudah belanja di ${storeName}.`].join('\n'));
+
+  try {
+    const userLang = await getUserLanguage(order.userId);
+    await ctx.telegram.sendMessage(order.userId, [t(userLang, 'paymentConfirmed'), '', `#${order.id}`, `${t(userLang, 'product')}: ${order.productName}`, '', t(userLang, 'yourItem'), item, '', t(userLang, 'thanks')].join('\n'));
+  } catch {}
+
   await ctx.answerCbQuery('Pesanan dikirim.');
   await ctx.editMessageText(`Pesanan #${order.id} sudah dikonfirmasi dan dikirim.`);
 });
 
 bot.action(/^reject:(.+)$/, async (ctx) => {
   if (!isAdmin(ctx)) {
-    await ctx.answerCbQuery('Khusus admin.');
+    await ctx.answerCbQuery(t(DEFAULT_LANG, 'adminOnly'));
     return;
   }
 
@@ -885,9 +1262,19 @@ bot.action(/^reject:(.+)$/, async (ctx) => {
     return;
   }
 
+  if (order.status !== 'Menunggu konfirmasi admin') {
+    await ctx.answerCbQuery(`Pesanan sudah ${order.status}.`);
+    return;
+  }
+
   order.status = 'Ditolak';
   await writeJson(ordersPath, orders);
-  await ctx.telegram.sendMessage(order.userId, `😔 Pesanan #${order.id} ditolak. Kalau pembayaran sudah benar, silakan hubungi owner ya.`, ownerButtons());
+
+  try {
+    const userLang = await getUserLanguage(order.userId);
+    await ctx.telegram.sendMessage(order.userId, t(userLang, 'orderRejected', { id: order.id }), ownerButtons(userLang));
+  } catch {}
+
   await ctx.answerCbQuery('Pesanan ditolak.');
   await ctx.editMessageText(`Pesanan #${order.id} ditolak.`);
 });
@@ -1029,13 +1416,13 @@ bot.action('admin:unban_user', async (ctx) => {
 
 bot.action('admin:broadcast', async (ctx) => {
   if (!isAdmin(ctx)) {
-    await ctx.answerCbQuery('Khusus admin.');
+    await ctx.answerCbQuery(t(DEFAULT_LANG, 'adminOnly'));
     return;
   }
 
-  adminSessions.set(ctx.from.id, { action: 'broadcast' });
   await ctx.answerCbQuery('Memuat...');
-  await editOrReply(ctx, ['📢 Kirim pesan broadcast untuk pembeli.', '', 'Ketik isi pesan yang mau dikirim.'].join('\n'), Markup.inlineKeyboard([[Markup.button.callback('⬅️ Kembali', 'admin:panel')]]));
+  adminSessions.set(ctx.from.id, { action: 'broadcast' });
+  await editOrReply(ctx, t(DEFAULT_LANG, 'broadcastPrompt'), Markup.inlineKeyboard([[Markup.button.callback('⬅️ Kembali', 'admin:panel')]]));
 });
 
 bot.action('admin:delete_group_menu', async (ctx) => {
@@ -1099,7 +1486,7 @@ bot.action(/^admin:products_page:(\d+)$/, async (ctx) => {
   }
 
   const products = await getProducts();
-  const page = Number(ctx.match[1]);
+  const page = clampPage(ctx.match[1], products.length);
   adminSessions.set(ctx.from.id, { action: 'manage_products', page });
   await ctx.answerCbQuery('Memuat...');
   await replyMenu(
@@ -1214,11 +1601,12 @@ bot.action(/^admin:remove_stock:(.+)$/, async (ctx) => {
     return;
   }
 
-  if (!product.stock.length) {
+  if (!productStock(product).length) {
     await ctx.answerCbQuery('Stok sudah kosong.');
     return;
   }
 
+  product.stock = productStock(product);
   product.stock.pop();
   await writeJson(productsPath, products);
   await ctx.answerCbQuery('1 stok dikurangi.');
@@ -1295,8 +1683,7 @@ bot.action(/^admin:delete_product:(.+)$/, async (ctx) => {
   const productId = ctx.match[1];
   await ctx.answerCbQuery('Memuat...');
   await editOrReply(ctx, 'Yakin hapus produk ini?', Markup.inlineKeyboard([
-    Markup.button.callback('✅ Ya, Hapus', `admin:confirm_delete:${productId}`),
-    Markup.button.callback('❌ Batal', 'admin:cancel')
+    [Markup.button.callback('✅ Ya, Hapus', `admin:confirm_delete:${productId}`), Markup.button.callback('❌ Batal', 'admin:cancel')]
   ]));
 });
 
@@ -1377,23 +1764,30 @@ bot.on('text', async (ctx) => {
     const message = ctx.message.text.trim();
 
     if (!message) {
-      await replyClean(ctx, 'Pesan broadcast tidak boleh kosong.');
+      await replyClean(ctx, t(DEFAULT_LANG, 'broadcastEmpty'));
       return;
     }
 
-    const orders = await getOrders();
-    const userIds = [...new Set(orders.map((order) => order.userId))];
+    const userIds = await getAllUserIds();
     let sent = 0;
+    let failed = 0;
+    const payload = `${t(DEFAULT_LANG, 'broadcastInfo')} ${storeName}\n\n${message}`;
 
     for (const userId of userIds) {
       try {
-        await ctx.telegram.sendMessage(userId, `📢 Info dari ${storeName}\n\n${message}`);
+        await ctx.telegram.sendMessage(userId, payload);
         sent += 1;
-      } catch {}
+      } catch {
+        failed += 1;
+      }
+
+      if ((sent + failed) % 25 === 0) {
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+      }
     }
 
     adminSessions.delete(ctx.from.id);
-    await replyClean(ctx, `✅ Broadcast terkirim ke ${sent} pembeli.`, adminProductMenu());
+    await replyClean(ctx, t(DEFAULT_LANG, 'broadcastDone', { sent, failed, total: userIds.length }), adminProductMenu());
     return;
   }
 
@@ -1470,7 +1864,7 @@ bot.on('text', async (ctx) => {
         index += 1;
       }
 
-      const product = { id, name: session.data.name, groupName: session.data.groupName, icon: session.data.icon, price: session.data.price, description: session.data.description, stock };
+      const product = { id, name: session.data.name, groupName: session.data.groupName, icon: session.data.icon || '🛍️', price: session.data.price, description: session.data.description, stock };
       products.push(product);
       await writeJson(productsPath, products);
       adminSessions.delete(ctx.from.id);
@@ -1549,7 +1943,7 @@ bot.on('text', async (ctx) => {
       return;
     }
 
-    product.stock = parseStockText(ctx.message.text);
+    product.stock = ctx.message.text.trim() === '-' ? [] : parseStockText(ctx.message.text);
     await writeJson(productsPath, products);
     adminSessions.delete(ctx.from.id);
     await replyClean(ctx, [`✅ Data stok berhasil diupdate.`, '', stockManageMessage(product)].join('\n'), productStockButtons(product.id));
@@ -1572,6 +1966,7 @@ bot.on('text', async (ctx) => {
       return;
     }
 
+    product.stock = productStock(product);
     product.stock.push(...stock);
     await writeJson(productsPath, products);
     adminSessions.delete(ctx.from.id);
